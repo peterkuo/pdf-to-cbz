@@ -24,6 +24,8 @@ const state = {
   quality: 0.88,         // 0.6 .. 1.0
   coverAlign: true,
   rangeText: '',
+  renderedSettings: null,
+  loadingPdf: false,
   pdfDoc: null,
   pdfBytes: null,
   pdfName: '',
@@ -278,7 +280,7 @@ function syncControlsUI() {
         ? tUi('rangeCountHint', { n: parsed.pages.length })
         : tUi('rangeAllHint', { n: state.pdfPageCount });
     }
-    el('renderBtn').disabled = state.rendering || Boolean(parsed.error);
+    el('renderBtn').disabled = state.loadingPdf || state.rendering || Boolean(parsed.error);
   } else {
     rangeErr.hidden = true;
     rangeHint.textContent = '';
@@ -292,6 +294,18 @@ function syncControlsUI() {
   el('passwordPanel').hidden = !(isPdf && state.pdfBytes && !state.pdfDoc && state.awaitingPassword);
 }
 
+// A thumbnail belongs to the PDF and settings captured at render start.
+// Gallery order and exclusions remain independent of the encoded pixels.
+function pdfSettings() {
+  return JSON.stringify([state.rangeText.trim(), state.formatPdf, state.scale,
+    state.formatPdf === 'png' ? null : state.quality]);
+}
+
+function stalePdf() {
+  return state.mode === 'pdf' && (state.loadingPdf ||
+    (state.pdfPages.length && (!state.pdfDoc || state.renderedSettings !== pdfSettings())));
+}
+
 function updateStatusAndExport(customText, progressRatio) {
   const items = activeItems();
   const included = includedItems();
@@ -302,7 +316,8 @@ function updateStatusAndExport(customText, progressRatio) {
   if (customText !== undefined) {
     statusEl.textContent = customText;
   } else if (state.mode === 'pdf') {
-    if (!state.pdfDoc) statusEl.textContent = tUi('statusIdlePdf');
+    if (stalePdf()) statusEl.textContent = tUi('statusRerender');
+    else if (!state.pdfDoc) statusEl.textContent = tUi('statusIdlePdf');
     else if (!items.length) {
       const parsed = getParsedRange();
       statusEl.textContent = parsed.error ? '' : tUi('statusReadyToRender', { n: parsed.pages.length });
@@ -330,7 +345,7 @@ function updateStatusAndExport(customText, progressRatio) {
     fill.style.width = items.length ? '100%' : '0%';
   }
 
-  const canExport = !state.rendering && !state.packing && included.length > 0;
+  const canExport = !stalePdf() && !state.rendering && !state.packing && included.length > 0;
   el('downloadCbzBtn').disabled = !canExport;
   el('downloadZipBtn').disabled = !canExport;
 }
@@ -367,6 +382,7 @@ function canvasToBlob(canvas, format, quality) {
 function clearPdfPages() {
   for (const page of state.pdfPages) revokeUrl(page.url);
   state.pdfPages = [];
+  state.renderedSettings = null;
 }
 
 function clearPdfAll() {
@@ -466,12 +482,22 @@ async function handlePdfFile(file) {
     showError(tUi('pdfLoadError'));
     return;
   }
-  const buf = await file.arrayBuffer();
-  await openPdfBytes(new Uint8Array(buf), file.name, file.size);
+  if (state.loadingPdf || state.rendering || state.packing) return;
+  state.loadingPdf = true;
+  syncControlsUI();
+  updateStatusAndExport();
+  try {
+    const buf = await file.arrayBuffer();
+    await openPdfBytes(new Uint8Array(buf), file.name, file.size);
+  } finally {
+    state.loadingPdf = false;
+    syncControlsUI();
+    updateStatusAndExport();
+  }
 }
 
 async function renderPdfPages() {
-  if (!state.pdfDoc || state.rendering) return;
+  if (!state.pdfDoc || state.loadingPdf || state.packing || state.rendering) return;
   const parsed = getParsedRange();
   if (parsed.error || !parsed.pages.length) {
     syncControlsUI();
@@ -485,6 +511,8 @@ async function renderPdfPages() {
   renderGallery();
 
   const targetPages = parsed.pages;
+  const source = state.pdfDoc;
+  const settings = pdfSettings();
   const fmt = state.formatPdf;
   const scale = state.scale;
   const quality = state.quality;
@@ -506,7 +534,7 @@ async function renderPdfPages() {
 
     const canvas = document.createElement('canvas');
     try {
-      const page = await state.pdfDoc.getPage(pageNum);
+      const page = await source.getPage(pageNum);
       const viewport = page.getViewport({ scale });
       canvas.width = Math.max(1, Math.floor(viewport.width));
       canvas.height = Math.max(1, Math.floor(viewport.height));
@@ -520,6 +548,7 @@ async function renderPdfPages() {
       const bytes = new Uint8Array(await blob.arrayBuffer());
       const url = URL.createObjectURL(blob);
       totalBytes += bytes.byteLength;
+      if (source !== state.pdfDoc) { revokeUrl(url); break; }
       state.pdfPages.push({
         id: state.nextId++,
         pageNum,
@@ -548,6 +577,9 @@ async function renderPdfPages() {
     await new Promise(r => requestAnimationFrame(() => r()));
   }
 
+  if (source === state.pdfDoc && state.pdfPages.length === targetPages.length) {
+    state.renderedSettings = settings;
+  }
   state.rendering = false;
   state.cancelRequested = false;
   syncControlsUI();
@@ -957,7 +989,8 @@ previewDialog.addEventListener('keydown', e => {
 });
 
 async function packAndDownload(ext) {
-  if (state.packing || state.rendering) return;
+  if (state.packing || state.rendering || stalePdf()) return;
+  const mode = state.mode;
   const active = includedItems();
   if (!active.length) {
     showToast(tUi('noActivePages'));
@@ -968,6 +1001,10 @@ async function packAndDownload(ext) {
 
   await new Promise(r => requestAnimationFrame(() => r()));
   try {
+    // The progress frame yielded to input events. Check again before encoding.
+    const current = includedItems();
+    if (mode !== state.mode || stalePdf() || current.length !== active.length ||
+        current.some((item, i) => item !== active[i])) return;
     const entries = CbzPacker.buildArchiveEntries(
       active.map(it => ({ name: it.name, mime: it.mime, data: it.bytes, isCover: it.isCover, date: it.date })),
       { coverAlign: state.coverAlign }
@@ -1138,6 +1175,7 @@ for (const btn of document.querySelectorAll('[data-format]')) {
       state.formatPdf = fmt;
       savePrefs();
       syncControlsUI();
+      updateStatusAndExport();
     } else {
       if (state.formatImages === fmt) return;
       state.formatImages = fmt;
@@ -1155,6 +1193,7 @@ for (const btn of document.querySelectorAll('[data-scale]')) {
     state.scale = s;
     savePrefs();
     syncControlsUI();
+    updateStatusAndExport();
   };
 }
 
@@ -1163,6 +1202,7 @@ el('qualitySlider').oninput = () => {
   state.quality = Math.max(0.6, Math.min(1, val / 100));
   el('qualityValue').textContent = Math.round(state.quality * 100) + '%';
   savePrefs();
+  if (state.mode === 'pdf') updateStatusAndExport();
 };
 el('qualitySlider').onchange = async () => {
   if (state.mode === 'images' && (state.formatImages === 'webp' || state.formatImages === 'jpeg')) {
@@ -1173,7 +1213,7 @@ el('qualitySlider').onchange = async () => {
 el('pageRange').oninput = () => {
   state.rangeText = el('pageRange').value;
   syncControlsUI();
-  if (!state.pdfPages.length) updateStatusAndExport();
+  updateStatusAndExport();
 };
 
 el('coverAlign').onchange = () => {

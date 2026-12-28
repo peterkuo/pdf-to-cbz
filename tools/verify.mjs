@@ -330,7 +330,7 @@ test('archive builder produces isolated CSP copy and refuses networked/unlicense
   const version = html.match(/const RELEASE = '(v\d+)';/)[1];
   const archived = fixedHTML(html, version, license);
   assert.match(archived, /Content-Security-Policy/);
-  assert.match(archived, /archive:pdf-to-cbz:v001:/);
+  assert.ok(archived.includes('archive:pdf-to-cbz:' + version + ':'));
   assert.throws(() => fixedHTML(html + 'fetch(url)', version, license));
   assert.throws(() => fixedHTML(html, version, ''));
   assert.throws(() => fixedHTML(html + 'localStorage.clear()', version, license));
